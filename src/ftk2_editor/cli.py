@@ -20,6 +20,7 @@ from ftk2_editor import (
     rename_party_member_synced,
     set_carnival_tickets,
     verify_save,
+    write_save,
 )
 from ftk2_editor.viewmodel import party_from_run
 
@@ -120,7 +121,7 @@ def main() -> None:
         out = Path(args.output) if args.output else save_path
         if not args.no_backup and out.exists():
             print(f"Backup created: {backup(out)}")
-        out.write_bytes(encrypt_ftk2_text(text))
+        write_save(out, encrypt_ftk2_text(text))
         print(f"Encrypted {src} -> {out}")
         sys.exit(0)
 
@@ -259,12 +260,12 @@ def main() -> None:
     if user_path is not None and user_bytes is not None:
         if not args.no_backup:
             print(f"  Synced {user_path.name} roster backup: {backup(user_path)}")
-        user_path.write_bytes(user_bytes)
+        write_save(user_path, user_bytes)
         print(f"  Synced {user_path.name} PartyCharacters/LastRunCharacters")
 
     if not args.no_backup and output_path == save_path:
         print("\nWARNING: Overwriting live save file. Prefer letting --no-backup be off, or use --output.", file=sys.stderr)
-    output_path.write_bytes(modified)
+    write_save(output_path, modified)
     print(f"  Written to: {output_path}")
 
 

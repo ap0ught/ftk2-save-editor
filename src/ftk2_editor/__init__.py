@@ -1,8 +1,10 @@
 """FTK2 save file parser and editor.
 
 For The King II stores saves as UTF-8 text with a UTF-8 BOM, then
-XOR-obfuscates each Unicode character with the repeating key from
+XOR-obfuscates each UTF-16 code unit with the repeating key from
 ``SaveGameHelper`` in ``FTK2.dll`` (``encryptString = "21398xa2"``).
+The game reads one code unit at a time, so an astral character consumes
+two key positions -- see :func:`xor_crypt`.
 
 Under the obfuscation the payload is indented System.Text.Json JSON
 for ``UserData`` (``User.ftk2``) or a ``//**summary**//\\n`` +
@@ -15,8 +17,11 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import re
 import shutil
 import uuid
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Collection
 
@@ -48,12 +53,41 @@ FTK2_ASSETS_DIR = (
 )
 
 
+@lru_cache(maxsize=16)
+def _xor_table(ch: str) -> bytes:
+    """256-byte translate table that XORs every byte with *ch*."""
+    k = ord(ch)
+    return bytes(b ^ k for b in range(256))
+
+
 def xor_crypt(text: str, key: str = ENCRYPT_KEY) -> str:
-    """XOR each character with the repeating key (encrypt == decrypt)."""
+    """XOR each UTF-16 code unit with the repeating key (encrypt == decrypt).
+
+    The game walks UTF-16 *code units*, not Unicode scalar values.
+    ``SaveGameHelper._readEncryptedFile`` calls ``StreamReader.Read()`` once per
+    unit and ``_encryptOrDecryptChar(pChar, num++)`` advances the key index per
+    unit, so an astral character (two units) consumes two key positions.
+    Walking Python code points instead desynchronises the key stream at the
+    first non-BMP character, and every character after it decrypts to garbage
+    that the game's ``System.Text.Json`` rejects outright -- while this module
+    still reads its own output back without complaint.
+
+    Every key character is below 0x100, so only the low byte of a unit changes
+    and the high byte -- which is what distinguishes the surrogate ranges -- is
+    preserved. That makes the byte-slice loop below equivalent to a per-unit
+    XOR while staying fast enough for multi-megabyte runs.
+    """
     if not key:
         raise ValueError("encrypt key must be non-empty")
+    for ch in key:
+        if ord(ch) > 0xFF:
+            raise ValueError("encrypt key must be single-byte characters")
     kl = len(key)
-    return "".join(chr(ord(ch) ^ ord(key[i % kl])) for i, ch in enumerate(text))
+    raw = text.encode("utf-16-le", "surrogatepass")
+    out = bytearray(raw)
+    for j in range(kl):
+        out[2 * j :: 2 * kl] = raw[2 * j :: 2 * kl].translate(_xor_table(key[j]))
+    return out.decode("utf-16-le", "surrogatepass")
 
 
 def decrypt_ftk2_bytes(data: bytes, key: str = ENCRYPT_KEY) -> str:
@@ -78,8 +112,33 @@ def load_user_json(data: bytes, key: str = ENCRYPT_KEY) -> dict[str, Any]:
 
 def dump_user_json(obj: dict[str, Any], *, indent: int = 2) -> str:
     """Serialize a UserData-like dict the way the game tends to write it."""
-    # Game uses JsonHelper with indented JSON and \\r\\n on Windows/Proton.
-    return json.dumps(obj, indent=indent, ensure_ascii=False) + "\n"
+    # Game uses JsonHelper with indented JSON and \r\n on Windows/Proton.
+    return dump_json_for_game(obj, indent=indent) + "\n"
+
+
+_NON_BMP = re.compile("[\U00010000-\U0010ffff]")
+
+
+def _surrogate_escapes(match: re.Match[str]) -> str:
+    """Rewrite one astral character as its ``\\uXXXX\\uXXXX`` surrogate pair."""
+    value = ord(match.group()) - 0x10000
+    return f"\\u{0xD800 + (value >> 10):04X}\\u{0xDC00 + (value & 0x3FF):04X}"
+
+
+def escape_non_bmp(text: str) -> str:
+    """Escape non-BMP characters as surrogate pairs, the way the game stores them.
+
+    The game's own saves hold ``"\\uD83D\\uDC09..."`` rather than a literal
+    emoji. Writing the literal character is only safe because :func:`xor_crypt`
+    is unit-based; matching the game keeps a save byte-comparable with the
+    game's output and keeps hand-edited payloads safe to re-import.
+    """
+    return _NON_BMP.sub(_surrogate_escapes, text)
+
+
+def dump_json_for_game(obj: Any, *, indent: int = 2) -> str:
+    """Indented JSON with non-BMP characters escaped the way the game writes them."""
+    return escape_non_bmp(json.dumps(obj, indent=indent, ensure_ascii=False))
 
 
 def parse_ftk2(data: bytes) -> dict[str, Any]:
@@ -237,7 +296,7 @@ def edit_field(data: bytes, field_name: str, new_value: str) -> tuple[bytes, boo
 
     # Preserve original newline style when possible
     if "\r\n" in plain:
-        text = json.dumps(obj, indent=2, ensure_ascii=False).replace("\n", "\r\n")
+        text = dump_json_for_game(obj).replace("\n", "\r\n")
         if plain.endswith("\r\n"):
             text += "\r\n"
         elif plain.endswith("\n"):
@@ -276,7 +335,7 @@ def _split_gamerun_plain(plain: str) -> tuple[str, str, str] | None:
 
 def _dump_json_matching_newlines(obj: Any, sample_text: str) -> str:
     """Serialize JSON using CRLF if *sample_text* uses CRLF."""
-    text = json.dumps(obj, indent=2, ensure_ascii=False)
+    text = dump_json_for_game(obj)
     if "\r\n" in sample_text:
         text = text.replace("\n", "\r\n")
         if sample_text.endswith("\r\n") and not text.endswith("\r\n"):
@@ -2373,6 +2432,69 @@ def repair_follower_placement(data: bytes) -> tuple[bytes, bool, list[str]]:
     new_body = _dump_json_matching_newlines(run, body_text)
     new_plain = f"//**{summary_text}**//{joiner}{new_body}"
     return encrypt_ftk2_text(new_plain), True, repaired
+
+
+class SaveVerificationError(RuntimeError):
+    """Raised when a payload would not be readable by the game."""
+
+
+def _save_body(plain: str) -> str:
+    """The JSON part of a decrypted save.
+
+    ``GameRuns/*.ftk2`` carry a ``//**{summary}**//`` header ahead of the JSON;
+    ``User.ftk2`` is JSON from the first character.
+    """
+    if not plain.lstrip().startswith("//**"):
+        return plain
+    end = plain.find("**//")
+    if end == -1:
+        return plain
+    rest = plain[end + 4 :]
+    if rest.startswith("\r\n"):
+        return rest[2:]
+    if rest.startswith("\n"):
+        return rest[1:]
+    return rest
+
+
+def verify_game_readable(data: bytes, *, key: str = ENCRYPT_KEY) -> str:
+    """Fail closed unless *data* decrypts to JSON the game can parse.
+
+    Mirrors what ``SaveGameHelper`` does on load -- XOR each UTF-16 code unit,
+    then hand the payload to ``System.Text.Json`` -- so this catches a payload
+    the game would reject while this module still reads back its own output.
+    Returns the decrypted plaintext on success.
+    """
+    plain = decrypt_ftk2_bytes(data, key)
+    body = _save_body(plain)
+    try:
+        json.loads(body)
+    except json.JSONDecodeError as exc:
+        line = body.count("\n", 0, exc.pos) + 1
+        column = exc.pos - (body.rfind("\n", 0, exc.pos) + 1)
+        raise SaveVerificationError(
+            f"the game would not be able to read this save: {exc.msg} "
+            f"(line {line}, column {column})"
+        ) from exc
+    return plain
+
+
+def write_save(path: Path | str, data: bytes, *, key: str = ENCRYPT_KEY) -> None:
+    """Verify *data* the way the game will read it, then replace *path*.
+
+    Verification runs before anything touches disk, so a payload the game
+    cannot parse never lands; the temporary file plus :func:`os.replace` means
+    an interrupted write cannot leave a half-written save behind.
+    """
+    verify_game_readable(data, key=key)
+    target = Path(path)
+    tmp = target.with_name(target.name + ".tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
 
 
 def backup(path: Path | str) -> Path:

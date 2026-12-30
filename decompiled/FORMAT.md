@@ -24,7 +24,33 @@ private static char _encryptOrDecryptChar(char pChar, int pIndex)
 }
 ```
 
-Indices are **Unicode character** indices after UTF-8 decode (as `StreamReader` / string XOR), not raw byte indices.
+Indices are **UTF-16 code unit** indices after UTF-8 decode, not raw byte
+indices and **not Unicode scalar (code point) indices**.
+
+The read loop makes this unambiguous:
+
+```csharp
+using StreamReader sourceStream = await FileIO.OpenText(pFilePath);   // File.OpenText => UTF-8
+while (!sourceStream.EndOfStream)
+{
+    char pChar = (char)sourceStream.Read();      // ONE UTF-16 code unit per call
+    pChar = _encryptOrDecryptChar(pChar, num++); // key index advances per code unit
+    targetStream.Write(pChar);
+}
+```
+
+`StreamReader.Read()` hands back a single UTF-16 code unit. An astral character
+(emoji, CJK extension B, ...) is a surrogate pair, so it consumes **two** key
+positions. Indexing by code point instead desynchronises the key stream at the
+first non-BMP character and every character after it decrypts to garbage --
+which `System.Text.Json` rejects with e.g. `'0x07' is invalid within a JSON
+string`, while a Python reader using the same wrong indexing still reads its own
+output back without complaint.
+
+The game also stores non-BMP characters escaped as surrogate pairs
+(`"\uD83D\uDC09..."`), leaving BMP characters such as CJK raw. Writing a literal
+emoji is survivable only when the XOR is unit-indexed; matching the game keeps
+saves byte-comparable with the game's own output.
 
 ## Extensions
 
@@ -145,11 +171,15 @@ Earlier notes calling this “protobuf-like binary” were wrong.
 
 ```bash
 export DOTNET_ROOT="$PWD/.tools/dotnet"
-export PATH="$DOTNET_ROOT:$PWD/.tools/bin:$PATH"
-ilspycmd "/path/to/Managed/FTK2.dll" -t SaveGameHelper -r "/path/to/Managed" > decompiled/SaveGameHelper.cs
+ILSPY=("$PWD/.tools/dotnet/dotnet" exec "$PWD/.tools/nupkgs/extract-good/tools/net8.0/any/ilspycmd.dll")
+"${ILSPY[@]}" "/path/to/Managed/FTK2.dll" -t SaveGameHelper -r "/path/to/Managed" > decompiled/SaveGameHelper.cs
 ```
 
-`.tools/` is gitignored (portable .NET SDK + ilspycmd).
+Invoke the dll directly rather than through `.tools/bin/ilspycmd`: that wrapper
+carries an absolute path from before the repo moved and no longer resolves.
+
+`.tools/` is gitignored (portable .NET SDK + ilspycmd). `FileIO` is not in
+`FTK2.dll` — it lives in `PlayEveryWare.dll` alongside it.
 
 Narrative of how the key was found: [`HOWTO.md`](HOWTO.md).
 

@@ -52,6 +52,7 @@ from ftk2_editor import (
     backup,
     carry_over_consumables,
     decrypt_ftk2_bytes,
+    dump_json_for_game,
     ensure_character_herb_tool_minimum,
     ensure_party_herb_tool_minimum,
     ensure_party_food_minimum,
@@ -64,6 +65,7 @@ from ftk2_editor import (
     set_carnival_tickets,
     set_character_gold,
     swap_character_class,
+    write_save,
 )
 from ftk2_editor.viewmodel import (
     companion_catalog,
@@ -820,7 +822,7 @@ class MainWindow(QMainWindow):
                 if not ok:
                     QMessageBox.critical(self, APP_TITLE, "Could not find that item in the run.")
                     return
-                self._path.write_bytes(modified)
+                write_save(self._path, modified)
                 self.statusBar().showMessage(
                     f"Replaced {old_config} → {new_config} on {row.get('name')} (backup {bak.name})"
                 )
@@ -868,7 +870,7 @@ class MainWindow(QMainWindow):
                 if not ok:
                     QMessageBox.critical(self, APP_TITLE, "Could not find that character in the run.")
                     return
-                self._path.write_bytes(modified)
+                write_save(self._path, modified)
                 self.statusBar().showMessage(
                     f"Added {config} to {row.get('name')} (backup {bak.name})"
                 )
@@ -1207,12 +1209,12 @@ class MainWindow(QMainWindow):
                 user_original = user_path.read_bytes()
             try:
                 if user_bak is not None and user_path is not None and user_modified is not None:
-                    user_path.write_bytes(user_modified)
-                self._path.write_bytes(data)
+                    write_save(user_path, user_modified)
+                write_save(self._path, data)
             except Exception:
                 if user_original is not None and user_path is not None:
-                    user_path.write_bytes(user_original)
-                self._path.write_bytes(original)
+                    write_save(user_path, user_original)
+                write_save(self._path, original)
                 raise
             message = f"{old_name}: " + ", ".join(changes) + f" (backup {bak.name})"
             if user_bak is not None and user_path is not None:
@@ -1269,7 +1271,7 @@ class MainWindow(QMainWindow):
                         f"Could not update {row.get('name')}.",
                     )
                     return
-            self._path.write_bytes(data)
+            write_save(self._path, data)
             self.statusBar().showMessage(
                 f"Saved gold={gold:,} for {len(targets)} characters (backup {bak.name})"
             )
@@ -1357,7 +1359,7 @@ class MainWindow(QMainWindow):
                 return
 
             bak = backup(self._path)
-            self._path.write_bytes(modified)
+            write_save(self._path, modified)
             self.statusBar().showMessage(
                 f"Updated {updated} consumable stacks for {row.get('name')} (backup {bak.name})"
             )
@@ -1432,7 +1434,7 @@ class MainWindow(QMainWindow):
                 )
                 return
             bak = backup(self._path)
-            self._path.write_bytes(modified)
+            write_save(self._path, modified)
             self.statusBar().showMessage(
                 f"Updated {updated} consumable stacks across {len(targets)} characters (backup {bak.name})"
             )
@@ -1487,7 +1489,7 @@ class MainWindow(QMainWindow):
                 )
                 return
             bak = backup(self._path)
-            self._path.write_bytes(modified)
+            write_save(self._path, modified)
             self.statusBar().showMessage(
                 f"Updated {updated} snack stacks (snickerdoodle/hotdog to 10) across {len(targets)} characters (backup {bak.name})"
             )
@@ -1547,7 +1549,7 @@ class MainWindow(QMainWindow):
                 return
 
             bak = backup(self._path)
-            self._path.write_bytes(modified)
+            write_save(self._path, modified)
             self.statusBar().showMessage(
                 f"Carried over {updated} consumable entries from {source.name} (backup {bak.name})"
             )
@@ -1586,7 +1588,7 @@ class MainWindow(QMainWindow):
                     "Could not set Carnival tickets (not a GameRun or has no ItemPools).",
                 )
                 return
-            self._path.write_bytes(modified)
+            write_save(self._path, modified)
             self.statusBar().showMessage(f"Set Carnival tickets = {amount} (backup {bak.name})")
             self.load_path(self._path)
         except Exception as exc:  # noqa: BLE001
@@ -1684,7 +1686,7 @@ class MainWindow(QMainWindow):
                         "(not a GameRun, or no such character).",
                     )
                     return
-                self._path.write_bytes(modified)
+                write_save(self._path, modified)
                 self.statusBar().showMessage(
                     f"Set {name}'s Wheel Wedges to {count} (backup {bak.name})"
                 )
@@ -1746,7 +1748,7 @@ class MainWindow(QMainWindow):
             return
         try:
             bak = backup(self._path)
-            self._path.write_bytes(modified)
+            write_save(self._path, modified)
             self.statusBar().showMessage(
                 f"Placed {len(repaired)} follower(s) (backup {bak.name})"
             )
@@ -1940,7 +1942,7 @@ class MainWindow(QMainWindow):
                     "overwrite the slot).",
                 )
                 return
-            self._path.write_bytes(modified)
+            write_save(self._path, modified)
             self.statusBar().showMessage(
                 f"Created Evil Reflection of {host_name} (backup {bak.name})"
             )
@@ -2114,7 +2116,7 @@ class MainWindow(QMainWindow):
                     "No changes were made and no backup was created.",
                 )
                 return
-            self._path.write_bytes(modified)
+            write_save(self._path, modified)
             self.statusBar().showMessage(
                 f"Gave {count} \u00d7 {label} to {changed} party member(s) "
                 f"(backup {bak.name})"
@@ -2350,7 +2352,7 @@ class MainWindow(QMainWindow):
                     "remove the current one first).",
                 )
                 return
-            self._path.write_bytes(modified)
+            write_save(self._path, modified)
             label = "pet" if is_pet else "mercenary"
             self.statusBar().showMessage(
                 f"Recruited {label} {class_name} (tier {tier}) for "
@@ -2396,7 +2398,7 @@ class MainWindow(QMainWindow):
                     "GUID, or not a removable follower).",
                 )
                 return
-            self._path.write_bytes(modified)
+            write_save(self._path, modified)
             self.statusBar().showMessage(
                 f"Removed {label} {follower_name} (backup {bak.name})"
             )
@@ -2454,7 +2456,7 @@ class MainWindow(QMainWindow):
                     "Could not swap the class (not a GameRun or unknown character).",
                 )
                 return
-            self._path.write_bytes(modified)
+            write_save(self._path, modified)
             self.statusBar().showMessage(
                 f"Swapped {row.get('name')} class {old_class} -> {new_class} (backup {bak.name})"
             )
@@ -2539,7 +2541,7 @@ class MainWindow(QMainWindow):
             else:
                 obj = json.loads(plain)
                 Path(out).write_text(
-                    json.dumps(obj, indent=2, ensure_ascii=False) + "\n",
+                    dump_json_for_game(obj) + "\n",
                     encoding="utf-8",
                 )
             self.statusBar().showMessage(f"Exported {out}")

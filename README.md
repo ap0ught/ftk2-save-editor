@@ -87,6 +87,12 @@ ftk2-edit --output /tmp/Patched.ftk2 --set LocalStats.SOME_STAT=999
 ftk2-edit --verify-only
 ```
 
+`--verify-only` is a **shallow** check: BOM present, plausible size, and the
+plaintext looks like JSON. It does not parse a `GameRuns/*.ftk2` body, because
+those start with the `//**{summary}**//` header rather than `{`, so it will
+report "All checks passed" on a run save the game cannot read. The authoritative
+check is `verify_game_readable()` / `write_save()` below.
+
 ## Warnings
 
 - Edit a copy, or use `--output` to write elsewhere
@@ -94,6 +100,27 @@ ftk2-edit --verify-only
 - Quit the game first — it overwrites `User.ftk2` on exit
 - Steam Cloud may overwrite local edits
 - `GameRuns/*.ftk2` are large expedition states; prefer editing `User.ftk2` unless you know the schema
+
+## Every save is checked before it is written
+
+The obfuscation key advances per **UTF-16 code unit**, and the game reads one
+code unit at a time (`StreamReader.Read()` in `SaveGameHelper._readEncryptedFile`).
+An emoji or any other non-BMP character is two code units, so indexing the key
+by code point desynchronises it at that character and turns the rest of the file
+into garbage. The game's `System.Text.Json` then refuses the save with
+`'0x07' is invalid within a JSON string`, while this editor still reads its own
+output back perfectly — which is what made the bug invisible.
+
+So the writer is now fail-closed. `write_save()` decrypts the candidate exactly
+the way the game will, parses it, and only then replaces the file (via a
+temporary file plus `os.replace`, so an interrupted write cannot truncate a
+save). `verify_game_readable()` exposes the same check on its own and raises
+`SaveVerificationError` with the offending line and column. Every write path in
+the GUI and the CLI goes through it.
+
+Non-BMP characters are also escaped as surrogate pairs on the way out, which is
+how the game's own saves hold them, so a save stays byte-comparable with the
+game's output.
 
 ## Decompiled sources
 

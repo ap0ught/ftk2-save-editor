@@ -9,6 +9,7 @@ import ftk2_editor as editor
 
 from ftk2_editor import (
     ENCRYPT_KEY,
+    FTK2_BOM,
     add_evil_reflection,
     add_mercenary,
     add_pet,
@@ -23,6 +24,7 @@ from ftk2_editor import (
     ensure_party_herb_tool_minimum,
     ensure_party_food_minimum,
     encrypt_ftk2_text,
+    escape_non_bmp,
     parse_ftk2,
     remove_follower,
     repair_follower_placement,
@@ -31,10 +33,13 @@ from ftk2_editor import (
     replace_character_thing,
     give_carnival_wheel_piece,
     grant_thing_to_party,
+    SaveVerificationError,
     set_carnival_tickets,
     set_character_thing_stack,
     swap_character_class,
+    verify_game_readable,
     verify_save,
+    write_save,
     xor_crypt,
 )
 
@@ -2538,6 +2543,155 @@ def test_add_evil_reflection_is_fail_closed():
     modified, ok, guid = add_evil_reflection(user, "hero-1")
     assert ok is False
     assert modified == user
+
+
+# --- key stream must advance per UTF-16 code unit ---------------------------
+#
+# The game reads one UTF-16 code unit at a time (StreamReader.Read()) and
+# advances the key index per unit, so an astral character consumes two key
+# positions. Walking code points instead desyncs the key at the first non-BMP
+# character and turns the rest of the file into garbage: the editor still reads
+# its own output back, and the game's System.Text.Json then rejects it.
+
+
+def _xor_per_code_unit(text: str, key: str = ENCRYPT_KEY) -> str:
+    """Reference implementation of the game's loop, one UTF-16 unit at a time."""
+    units = text.encode("utf-16-le")
+    out = bytearray(units)
+    for index in range(len(units) // 2):
+        value = int.from_bytes(units[2 * index : 2 * index + 2], "little")
+        value ^= ord(key[index % len(key)])
+        out[2 * index : 2 * index + 2] = value.to_bytes(2, "little")
+    return out.decode("utf-16-le")
+
+
+def _astral_run_blob(name: str) -> bytes:
+    summary = {"runID": "r", "saveName": "M"}
+    run = {
+        "Entities": [
+            {
+                "Guid": "hero-1",
+                "Components": {
+                    "CharacterComponent": {
+                        "DisplayName": name,
+                        "ConfigName": "MONK",
+                        "CharacterType": "STANDARD",
+                        "CurrentHealth": 31,
+                    },
+                    "PlayerComponent": {"IsPlayer": True},
+                },
+            }
+        ]
+    }
+    text = f"//**{json.dumps(summary)}**//\n" + dump_user_json(run)
+    return encrypt_ftk2_text(text)
+
+
+def test_xor_crypt_matches_a_per_code_unit_reference():
+    text = "ascii only"
+    assert xor_crypt(text) == _xor_per_code_unit(text)
+
+
+def test_xor_crypt_advances_the_key_twice_for_an_astral_character():
+    # The bug in one assertion: the character right after an emoji must still
+    # line up with the game's key stream.
+    text = "\U0001F409" + "abc"
+    assert xor_crypt(text) == _xor_per_code_unit(text)
+    assert xor_crypt(xor_crypt(text)) == text
+
+
+def test_xor_crypt_rejects_a_multibyte_key():
+    with pytest.raises(ValueError):
+        xor_crypt("payload", "\u0130")
+
+
+def test_escape_non_bmp_uses_surrogate_pairs_like_the_game():
+    assert escape_non_bmp("\U0001F409x") == "\\uD83D\\uDC09x"
+
+
+def test_dump_user_json_never_emits_a_raw_astral_character():
+    text = dump_user_json({"DisplayName": "\U0001F409\u53ef\u662f"})
+    assert "\U0001F409" not in text
+    assert "\\uD83D\\uDC09" in text
+    # BMP characters are left alone, matching the game's own output.
+    assert "\u53ef\u662f" in text
+
+
+def test_round_trip_with_an_astral_name_stays_game_readable():
+    blob = _astral_run_blob("\U0001F409\u53ef\u662f\u5e1d\u738b\u4e4b\u5f81\u554a")
+    verify_game_readable(blob)
+    # Re-dumping what we read must be stable, so a second save cannot drift.
+    once = encrypt_ftk2_text(decrypt_ftk2_bytes(blob))
+    verify_game_readable(once)
+    assert decrypt_ftk2_bytes(once) == decrypt_ftk2_bytes(blob)
+    assert parse_ftk2(once)["json"]["Entities"][0]["Components"]["CharacterComponent"][
+        "DisplayName"
+    ] == "\U0001F409\u53ef\u662f\u5e1d\u738b\u4e4b\u5f81\u554a"
+
+
+def _xor_per_code_point(text: str, key: str = ENCRYPT_KEY) -> str:
+    """The pre-fix implementation: key index advanced per code point."""
+    return "".join(
+        chr(ord(ch) ^ ord(key[i % len(key)])) for i, ch in enumerate(text)
+    )
+
+
+def _payload_with_astral_name() -> str:
+    """A payload holding a *raw* emoji, as the pre-fix editor wrote it."""
+    summary = {"runID": "r", "saveName": "M"}
+    body = json.dumps({"Entities": [], "Name": "\U0001F409\u53ef\u662f"}, indent=2, ensure_ascii=False)
+    return f"//**{json.dumps(summary)}**//\n{body}\n"
+
+
+def _file_encoded_per_code_point(text: str) -> bytes:
+    """Build the file the pre-fix editor wrote, bypassing :func:`encrypt_ftk2_text`."""
+    return FTK2_BOM + _xor_per_code_point(text).encode("utf-8")
+
+
+def test_verify_game_readable_accepts_a_unit_indexed_payload():
+    # With the unit-based XOR a raw emoji round-trips fine, which is the other
+    # half of the fix: the payload no longer depends on astral chars being
+    # escaped in order to survive the key stream.
+    verify_game_readable(encrypt_ftk2_text(_payload_with_astral_name()))
+
+
+def test_verify_game_readable_rejects_a_key_desynced_payload():
+    # Exactly what the editor used to write for this save: the key index
+    # advanced per code point, so the emoji consumed one position instead of
+    # two and every character after it became garbage.
+    with pytest.raises(SaveVerificationError) as excinfo:
+        verify_game_readable(_file_encoded_per_code_point(_payload_with_astral_name()))
+    assert "line" in str(excinfo.value)
+
+
+def test_verify_game_readable_rejects_a_code_point_indexed_file_with_no_astral_chars():
+    # Without a non-BMP character the two indexings agree, which is why this
+    # only ever showed up on saves that happened to contain an emoji.
+    summary = {"runID": "r", "saveName": "M"}
+    text = f"//**{json.dumps(summary)}**//\n" + dump_user_json({"Name": "\u53ef\u662f"})
+    verify_game_readable(_file_encoded_per_code_point(text))
+
+
+def test_write_save_refuses_a_payload_the_game_cannot_read(tmp_path):
+    target = tmp_path / "run.ftk2"
+    good = _astral_run_blob("Alaric")
+    write_save(target, good)
+    assert target.read_bytes() == good
+
+    scrambled = _xor_per_code_unit(decrypt_ftk2_bytes(good))  # key desynced
+    with pytest.raises(SaveVerificationError):
+        write_save(target, encrypt_ftk2_text(scrambled))
+    assert target.read_bytes() == good, "a rejected payload must not reach disk"
+
+
+def test_write_save_leaves_no_temp_file_behind(tmp_path):
+    target = tmp_path / "run.ftk2"
+    write_save(target, _astral_run_blob("Alaric"))
+    assert [p.name for p in tmp_path.iterdir()] == ["run.ftk2"]
+
+
+def test_verify_game_readable_accepts_a_user_save():
+    verify_game_readable(encrypt_ftk2_text(dump_user_json({"LocalStats": {"TOTAL_LORE": 42}})))
 
 
 if __name__ == "__main__":
